@@ -10,3 +10,7 @@ bool whpx_has_xsave(void);
 bool whpx_has_xsaves(void);
 bool whpx_has_rdtscp(void);
 bool whpx_has_invpcid(void);
+
+bool whpx_snapshot_supported(void);
+void whpx_snapshot_init_vcpu(CPUState *cpu);
+void whpx_snapshot_discard(void);

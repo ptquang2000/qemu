@@ -5559,6 +5559,26 @@ qcow2_co_save_vmstate(BlockDriverState *bs, QEMUIOVector *qiov, int64_t pos)
         return offset;
     }
 
+    if (pos == 0) {
+        /*
+         * A loaded snapshot leaves its VM state in the active L1 table. Those
+         * clusters are shared with the snapshot, so that each write to them
+         * would first copy the old data.
+         */
+        BDRVQcow2State *s = bs->opaque;
+        uint64_t bytes = (uint64_t)(s->l1_size - s->l1_vm_state_index)
+                         << (s->cluster_bits + s->l2_bits);
+        int ret;
+
+        qemu_co_mutex_lock(&s->lock);
+        ret = qcow2_cluster_discard(bs, offset, bytes, QCOW2_DISCARD_NEVER,
+                                    false);
+        qemu_co_mutex_unlock(&s->lock);
+        if (ret < 0) {
+            return ret;
+        }
+    }
+
     BLKDBG_CO_EVENT(bs->file, BLKDBG_VMSTATE_SAVE);
     return bs->drv->bdrv_co_pwritev_part(bs, offset, qiov->size, qiov, 0, 0);
 }

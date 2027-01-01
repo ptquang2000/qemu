@@ -174,6 +174,13 @@ struct VirtIOSerial {
     VirtIODevice parent_obj;
 
     VirtQueue *c_ivq, *c_ovq;
+
+    /* A control message is with the guest; the next ones wait (see .c). */
+    bool ctl_busy;
+    uint32_t ctl_avail;
+    GByteArray *ctl_pending;
+    QEMUTimer *ctl_timer;
+
     /* Arrays of ivqs and ovqs: one per port */
     VirtQueue **ivqs, **ovqs;
 

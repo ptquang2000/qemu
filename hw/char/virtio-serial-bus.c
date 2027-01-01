@@ -24,6 +24,7 @@
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "migration/qemu-file-types.h"
+#include "migration/vmstate.h"
 #include "monitor/monitor.h"
 #include "monitor/hmp.h"
 #include "qemu/error-report.h"
@@ -222,7 +223,30 @@ static void flush_queued_data(VirtIOSerialPort *port)
     do_flush_queued_data(port, port->ovq, VIRTIO_DEVICE(port->vser));
 }
 
-static size_t send_control_msg(VirtIOSerial *vser, void *buf, size_t len)
+/*
+ * Control messages go to the guest one at a time.  The guest gives a buffer
+ * back after it handled the message in it, and then the next one goes.
+ *
+ * The Windows driver (vioser) can handle two messages on two CPUs at once.
+ * If a "closed" ends after the "open" that followed it, the port stays closed
+ * for the guest: it refuses to read and write until the next "open".
+ *
+ * ctl_pending has the waiting messages, each after its length (le16).
+ * A guest that does not give the buffer back gets the next message after
+ * CTL_WAIT_MS of its own time.
+ */
+#define CTL_WAIT_MS 10000
+
+/* The bytes that the guest has available for control messages. */
+static uint32_t control_bytes(VirtIOSerial *vser)
+{
+    unsigned int in, out;
+
+    virtqueue_get_avail_bytes(vser->c_ivq, &in, &out, UINT_MAX, UINT_MAX);
+    return in;
+}
+
+static size_t push_control_msg(VirtIOSerial *vser, const void *buf, size_t len)
 {
     VirtQueueElement *elem;
     VirtQueue *vq;
@@ -240,10 +264,68 @@ static size_t send_control_msg(VirtIOSerial *vser, void *buf, size_t len)
     /* TODO: detect a buffer that's too short, set NEEDS_RESET */
     iov_from_buf(elem->in_sg, elem->in_num, 0, buf, len);
 
+    /* Ask for a kick when the guest adds its next buffer. */
+    vser->ctl_busy = true;
+    vser->ctl_avail = control_bytes(vser);
+    virtio_queue_set_notification(vq, 1);
+    timer_mod(vser->ctl_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + CTL_WAIT_MS);
+
     virtqueue_push(vq, elem, len);
     virtio_notify(VIRTIO_DEVICE(vser), vq);
     g_free(elem);
 
+    return len;
+}
+
+/* The last message is done, or the wait for it is: send the next one. */
+static void next_control_msg(void *opaque)
+{
+    VirtIOSerial *vser = opaque;
+    GByteArray *pending = vser->ctl_pending;
+
+    vser->ctl_busy = false;
+    timer_del(vser->ctl_timer);
+    while (!vser->ctl_busy && pending->len) {
+        size_t len = lduw_le_p(pending->data);
+
+        push_control_msg(vser, pending->data + 2, len);
+        g_byte_array_remove_range(pending, 0, 2 + len);
+    }
+}
+
+static void drop_control_msgs(VirtIOSerial *vser)
+{
+    vser->ctl_busy = false;
+    timer_del(vser->ctl_timer);
+    g_byte_array_set_size(vser->ctl_pending, 0);
+}
+
+static size_t send_control_msg(VirtIOSerial *vser, void *buf, size_t len)
+{
+    GByteArray *pending = vser->ctl_pending;
+    uint8_t head[2];
+    size_t i, n;
+
+    if (!vser->ctl_busy) {
+        return push_control_msg(vser, buf, len);
+    }
+
+    /*
+     * Only the last state counts: a message takes the place of a waiting one
+     * with the same port and event.  This also bounds the list.
+     */
+    for (i = 0; i < pending->len; i += 2 + n) {
+        n = lduw_le_p(pending->data + i);
+        if (!memcmp(pending->data + i + 2, buf,
+                    offsetof(struct virtio_console_control, value))) {
+            g_byte_array_remove_range(pending, i, 2 + n);
+            break;
+        }
+    }
+    stw_le_p(head, len);
+    g_byte_array_append(pending, head, sizeof(head));
+    g_byte_array_append(pending, buf, len);
     return len;
 }
 
@@ -510,6 +592,19 @@ static void handle_control_message(VirtIOSerial *vser,
 
 static void control_in(VirtIODevice *vdev, VirtQueue *vq)
 {
+    VirtIOSerial *vser = VIRTIO_SERIAL(vdev);
+
+    /*
+     * Not each kick is from the guest: the start of ioeventfd, at each start
+     * of the VM, kicks all queues.  Look if there is a new buffer, and ask
+     * for the next kick before the look.
+     */
+    if (vser->ctl_busy) {
+        virtio_queue_set_notification(vq, 1);
+        if (control_bytes(vser) > vser->ctl_avail) {
+            next_control_msg(vser);
+        }
+    }
 }
 
 static void control_out(VirtIODevice *vdev, VirtQueue *vq)
@@ -658,6 +753,8 @@ static void guest_reset(VirtIOSerial *vser)
     VirtIOSerialPort *port;
     VirtIOSerialPortClass *vsc;
 
+    drop_control_msgs(vser);
+
     QTAILQ_FOREACH(port, &vser->ports, next) {
         vsc = VIRTIO_SERIAL_PORT_GET_CLASS(port);
 
@@ -711,6 +808,64 @@ static void vser_reset(VirtIODevice *vdev)
     guest_reset(vser);
 }
 
+static bool control_msgs_needed(void *opaque)
+{
+    VirtIOSerial *vser = opaque;
+
+    return vser->ctl_busy;
+}
+
+static int control_msgs_post_load(void *opaque, int version_id)
+{
+    VirtIOSerial *vser = opaque;
+    GByteArray *pending = vser->ctl_pending;
+    size_t i, n;
+
+    for (i = 0; i < pending->len; i += 2 + n) {
+        if (pending->len - i < 2) {
+            return -EINVAL;
+        }
+        n = lduw_le_p(pending->data + i);
+        if (n < sizeof(struct virtio_console_control) ||
+            n > pending->len - i - 2) {
+            return -EINVAL;
+        }
+    }
+    if (vser->ctl_busy) {
+        timer_mod(vser->ctl_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + CTL_WAIT_MS);
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_control_msgs = {
+    .name = "virtio-serial-device/control-msgs",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = control_msgs_needed,
+    .post_load = control_msgs_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(ctl_busy, VirtIOSerial),
+        VMSTATE_UINT32(ctl_avail, VirtIOSerial),
+        VMSTATE_GBYTEARRAY(ctl_pending, VirtIOSerial, 1),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+/* No fields: the stream changes only when a control message is under way. */
+static const VMStateDescription vmstate_virtio_serial_device = {
+    .name = "virtio-serial-device",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_control_msgs,
+        NULL
+    },
+};
+
 static void virtio_serial_save_device(VirtIODevice *vdev, QEMUFile *f)
 {
     VirtIOSerial *s = VIRTIO_SERIAL(vdev);
@@ -761,6 +916,8 @@ static void virtio_serial_save_device(VirtIODevice *vdev, QEMUFile *f)
             qemu_put_virtqueue_element(vdev, f, port->elem);
         }
     }
+
+    vmstate_save_vmsd(f, &vmstate_virtio_serial_device, s, NULL, &error_abort);
 }
 
 static void virtio_serial_post_load_timer_cb(void *opaque)
@@ -777,14 +934,21 @@ static void virtio_serial_post_load_timer_cb(void *opaque)
     for (i = 0 ; i < s->post_load->nr_active_ports; ++i) {
         port = s->post_load->connected[i].port;
         host_connected = s->post_load->connected[i].host_connected;
-        if (host_connected != port->host_connected) {
+        if (!host_connected && port->host_connected) {
             /*
              * We have to let the guest know of the host connection
              * status change
              */
-            send_control_event(s, port->id, VIRTIO_CONSOLE_PORT_OPEN,
-                               port->host_connected);
+            send_control_event(s, port->id, VIRTIO_CONSOLE_PORT_OPEN, 1);
         }
+        /*
+         * The opposite change gets no message.  A new process has no client
+         * at the load, and the client comes back some moments later.  For
+         * the guest agent a "closed" is an error: it opens the port again
+         * after 5 s, and a request in that time is lost.  Until the client is
+         * back, the data of the guest is dropped, as for each port with no
+         * host connection.
+         */
         vsc = VIRTIO_SERIAL_PORT_GET_CLASS(port);
         /*
          * TODO: let the guest know about new console size if it has changed
@@ -862,6 +1026,7 @@ static int virtio_serial_load_device(VirtIODevice *vdev, QEMUFile *f,
     unsigned int i;
     int ret;
     uint32_t tmp;
+    Error *err = NULL;
 
     /* Unused */
     qemu_get_be16s(f, (uint16_t *) &tmp);
@@ -888,6 +1053,11 @@ static int virtio_serial_load_device(VirtIODevice *vdev, QEMUFile *f,
         if (ret) {
             return ret;
         }
+    }
+
+    if (!vmstate_load_vmsd(f, &vmstate_virtio_serial_device, s, 1, &err)) {
+        error_report_err(err);
+        return -EINVAL;
     }
     return 0;
 }
@@ -1151,6 +1321,9 @@ static void virtio_serial_device_realize(DeviceState *dev, Error **errp)
 
     vser->post_load = NULL;
 
+    vser->ctl_pending = g_byte_array_new();
+    vser->ctl_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, next_control_msg, vser);
+
     QLIST_INSERT_HEAD(&vserdevices.devices, vser, next);
 }
 
@@ -1192,6 +1365,8 @@ static void virtio_serial_device_unrealize(DeviceState *dev)
     g_free(vser->ivqs);
     g_free(vser->ovqs);
     g_free(vser->ports_map);
+    timer_free(vser->ctl_timer);
+    g_byte_array_unref(vser->ctl_pending);
     if (vser->post_load) {
         g_free(vser->post_load->connected);
         timer_free(vser->post_load->timer);

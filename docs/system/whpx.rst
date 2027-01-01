@@ -80,6 +80,8 @@ as in a BTB flush when entering/exiting the guest. This results in a
 significant MMIO performance increase at the detriment of security
 mitigations.
 
+``-cpu host,svm=off,vmx=off`` disables nested virtualisation.
+
 Known issues on x86_64
 ----------------------
 
@@ -113,6 +115,16 @@ disables the PIC. In that configuration, using a UEFI is recommended.
 
 On this release, ``-M kernel-irqchip=`` is not expected to be manually
 set during normal operation. It remains as a debugging option.
+
+VM save-restore
+^^^^^^^^^^^^^^^
+Saving and restoring the memory of a guest (``snapshot-save``, ``savevm``) is
+experimental. It works with and without the Hyper-V enlightenments, but the
+restore must use the same ``hyperv=`` setting. It is blocked when nested
+virtualisation is enabled.
+
+Dirty page tracking is absent, so live migration copies all the memory again
+in each round.
 
 Known issues on Windows 11
 ^^^^^^^^^^^^^^^^^^^^^^^^^^

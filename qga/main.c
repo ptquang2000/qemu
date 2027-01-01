@@ -395,8 +395,14 @@ static void ga_log(const gchar *domain, GLogLevelFlags level,
 #ifndef _WIN32
         syslog(glib_log_level_to_system(level), "%s: %s", level_str, msg);
 #else
-        ReportEvent(s->event_log, glib_log_level_to_system(level),
-                    0, 1, NULL, 1, 0, &msg, NULL);
+        /* The Event Log service can start later than the agent. */
+        if (!s->event_log) {
+            s->event_log = RegisterEventSource(NULL, "qemu-ga");
+        }
+        if (s->event_log) {
+            ReportEvent(s->event_log, glib_log_level_to_system(level),
+                        0, 1, NULL, 1, 0, &msg, NULL);
+        }
 #endif
     } else if (level & s->log_level) {
         g_autoptr(GDateTime) now = g_date_time_new_now_utc();
@@ -1466,8 +1472,8 @@ static GAState *initialize_agent(GAConfig *config, int socket_activation)
     s->event_log = RegisterEventSource(NULL, "qemu-ga");
     if (!s->event_log) {
         g_autofree gchar *errmsg = g_win32_error_message(GetLastError());
-        g_critical("unable to register event source: %s", errmsg);
-        return NULL;
+        g_warning("unable to register event source, will try again: %s",
+                  errmsg);
     }
 
     /* On win32 the state directory is application specific (be it the default

@@ -472,9 +472,29 @@ GuestExec *qmp_guest_exec(const char *path,
         break;
     }
 
+#ifdef G_OS_WIN32
+    /*
+     * A service has no console.  glib then starts the program through its GUI
+     * helper, which has none either, so that Windows makes a new console for a
+     * console program and points its standard handles there, not to our pipes.
+     * The C runtime gets the pipes in another way, but PowerShell and .NET use
+     * the handles, and their output is lost.  With a console here, glib takes
+     * its console helper and the program inherits console and handles.  Each
+     * program gets a console of its own, which ends with it.
+     */
+    bool has_console = AllocConsole();
+#endif
+
     ret = g_spawn_async_with_pipes(NULL, argv, envp, flags,
             guest_exec_task_setup, &has_merge, &pid, input_data ? &in_fd : NULL,
             has_output ? &out_fd : NULL, has_output ? &err_fd : NULL, &gerr);
+
+#ifdef G_OS_WIN32
+    if (has_console) {
+        FreeConsole();
+    }
+#endif
+
     if (!ret) {
         error_setg(errp, "%s", gerr->message);
         g_error_free(gerr);
